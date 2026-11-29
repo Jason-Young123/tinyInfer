@@ -370,6 +370,31 @@ __global__ void lm_head_gemm_tcore(
 
 
 
+template <int M_TILE, int K_TILE, int N_TILE, int PP_STAGE>
+void launch_lm_head_gemm_tcore(
+    const __nv_bfloat16* X,
+    const __nv_bfloat16* weight,
+    size_t M,
+    size_t hidden_size,
+    size_t vocab_size,
+    __nv_bfloat16* O
+) {
+    const dim3 block_dim(LM_HEAD_THREADS);
+    /*const dim3 grid_dim(
+        (vocab_size + LM_HEAD_NUM_WARPS * N_TILE - 1) / (LM_HEAD_NUM_WARPS * N_TILE),
+        (M + M_TILE - 1) / M_TILE
+    );*/
+    const dim3 grid_dim(
+        (M + M_TILE - 1) / M_TILE,
+        (vocab_size + LM_HEAD_NUM_WARPS * N_TILE - 1) / (LM_HEAD_NUM_WARPS * N_TILE)
+    );
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    lm_head_gemm_tcore<M_TILE, K_TILE, N_TILE, PP_STAGE><<<grid_dim, block_dim, 0, stream>>>(X, weight, M, hidden_size, vocab_size, O);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+
 /******************************* 4. gemm_tcore: cp.async + ldmatrix + mma *******************************/
 /*
 // WMMA_* 为固定参数
@@ -534,7 +559,7 @@ __global__ void lm_head_gemm_tcore(
 
 
 /******************************* 5. gemm_tcore: tma + wmma + wmma *******************************/
-/*// One Warp computes one (M_TILE x N_TILE) output tile.
+// One Warp computes one (M_TILE x N_TILE) output tile.
 // One CTA contains 4 independent Warps, producing a M_TILE x (4 * N_TILE) output tile.
 template <int M_TILE, int K_TILE, int N_TILE, int PP_STAGE>
 __global__ void lm_head_gemm_tcore_tma(
@@ -593,7 +618,7 @@ __global__ void lm_head_gemm_tcore_tma(
     if (tid == 0) {
         #pragma unroll
         for (int stage = 0; stage < PP_STAGE; ++stage) {
-            cuda::ptx::mbarrier_init(&smem.ab.barrier[stage], 1);
+            cuda::ptx::mbarrier_init(&smem.ab.barrier[stage], 1); // Expected Arrival Count = 1
         }
         cuda::ptx::fence_proxy_async(cuda::ptx::space_shared);
     }
@@ -622,25 +647,28 @@ __global__ void lm_head_gemm_tcore_tma(
         size_t k0 = static_cast<size_t>(stage) * K_TILE;
         tma_load_2d_pair(&smem.ab.sA[stage][0], &tensor_map_A, static_cast<int32_t>(k0), static_cast<int32_t>(m0), &smem.ab.sB[stage][0], &tensor_map_B, static_cast<int32_t>(k0), static_cast<int32_t>(n0), &smem.ab.barrier[stage], TMA_BYTES);
     }
-    __syncthreads();
 
     // Mainloop: PP_STAGE-stage TMA pipeline.
     for (size_t iter = 0; iter < num_iters; ++iter) {
         int curr = static_cast<int>(iter % PP_STAGE);
-
-        // Stage 1: Wait for CURRENT A/B tiles.
-        tma_wait(&smem.ab.barrier[curr], barrier_phase[curr]);
-        barrier_phase[curr] ^= 1;
-
         size_t prefetch_iter = iter + PP_STAGE - 1;
         int next = static_cast<int>(prefetch_iter % PP_STAGE);
 
-        // Stage 2: Prefetch NEXT A/B tiles asynchronously.
+        // Stage 1: Prefetch NEXT A/B tiles asynchronously.
         if (prefetch_iter < num_iters) {
             size_t next_k0 = prefetch_iter * K_TILE;
-            tma_load_2d_pair(&smem.ab.sA[next][0], &tensor_map_A, static_cast<int32_t>(next_k0), static_cast<int32_t>(m0), &smem.ab.sB[next][0], &tensor_map_B, static_cast<int32_t>(next_k0), static_cast<int32_t>(n0), &smem.ab.barrier[next], TMA_BYTES);
-            __syncthreads();
+            tma_load_2d_pair(
+                &smem.ab.sA[next][0], &tensor_map_A,
+                static_cast<int32_t>(next_k0), static_cast<int32_t>(m0),
+                &smem.ab.sB[next][0], &tensor_map_B,
+                static_cast<int32_t>(next_k0), static_cast<int32_t>(n0),
+                &smem.ab.barrier[next], TMA_BYTES
+            );
         }
+
+        // Stage 2: Wait for CURRENT A/B tiles.
+        tma_wait(&smem.ab.barrier[curr], barrier_phase[curr]);
+        barrier_phase[curr] ^= 1;
 
         // Stage 3: Original WMMA computation.
         #pragma unroll
@@ -668,9 +696,8 @@ __global__ void lm_head_gemm_tcore_tma(
         }
 
         // All consumers must finish reading CURRENT SMEM before stage reuse.
-        if (iter + 1 < num_iters) __syncthreads();
+        __syncthreads();
     }
-    __syncthreads();
 
     // Store FP32 accumulators to shared memory.
     #pragma unroll
@@ -701,7 +728,7 @@ __global__ void lm_head_gemm_tcore_tma(
             }
         }
     }
-}*/
+}
 
 
 
@@ -733,29 +760,6 @@ void launch_lm_head_gemm_tcore_tma(
 
 
 
-template <int M_TILE, int K_TILE, int N_TILE, int PP_STAGE>
-void launch_lm_head_gemm_tcore(
-    const __nv_bfloat16* X,
-    const __nv_bfloat16* weight,
-    size_t M,
-    size_t hidden_size,
-    size_t vocab_size,
-    __nv_bfloat16* O
-) {
-    const dim3 block_dim(LM_HEAD_THREADS);
-    /*const dim3 grid_dim(
-        (vocab_size + LM_HEAD_NUM_WARPS * N_TILE - 1) / (LM_HEAD_NUM_WARPS * N_TILE),
-        (M + M_TILE - 1) / M_TILE
-    );*/
-    const dim3 grid_dim(
-        (M + M_TILE - 1) / M_TILE,
-        (vocab_size + LM_HEAD_NUM_WARPS * N_TILE - 1) / (LM_HEAD_NUM_WARPS * N_TILE)
-    );
-
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    lm_head_gemm_tcore<M_TILE, K_TILE, N_TILE, PP_STAGE><<<grid_dim, block_dim, 0, stream>>>(X, weight, M, hidden_size, vocab_size, O);
-    CUDA_CHECK(cudaGetLastError());
-}
 
 
 

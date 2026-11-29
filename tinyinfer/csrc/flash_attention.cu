@@ -1,298 +1,381 @@
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <mma.h>
+#include <math_constants.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <type_traits>
+#include <stdexcept>
+#include <string>
+
+#include <ATen/cuda/CUDAContext.h>
 #include "utils.cuh"
+#include "cpasync.cuh"
 
+namespace wmma = nvcuda::wmma;
 
-//对应flash attention v2原文算法, block采用三维布局
-template <typename T>
-__global__ void kernel_flash_attention( 
-    int target_seq_len, 
-    int src_seq_len, 
-    int q_heads, 
-    int kv_heads, 
-    int head_dim, 
-    // 当前 Q[0] 在完整 K/V 序列中的绝对 token 位置。
-    // 普通 prefill:      query_start_pos = 0
-    // chunked prefill:   query_start_pos = 已计算 token 数
-    // decode:            query_start_pos = 当前 decode token 的位置
-    int query_start_pos,
-    float scale,
-    bool is_causal, 
+namespace fa_detail {
 
-    const T* Q, 
-    const T* K, 
-    const T* V, 
-    T* O
-) {
-    int tid_x = threadIdx.x;//横向,blockDim.x列
-    int tid_y = threadIdx.y;//纵向,blockDim.y行
-    int bid_x = blockIdx.x;//x方向,总数 = #q_heads
-    int bid_y = blockIdx.y;//y方向,总数 = #batch
-    int bid_z = blockIdx.z;//z方向,总数 = Tr
-    const int p = q_heads / kv_heads;//计算比例系数
-    const int Br = blockDim.y;//Q纵向每块大小, 默认为32 (RTX 5090)
-    const int Bc = blockDim.x;//K/V纵向分块大小, 默认为32
-    const int Tc = (src_seq_len + Bc - 1) / Bc;//对应原始论文中K/V纵向分块数Tc,其中Bc = 32
+constexpr int NUM_WARPS = 4;
+constexpr int NUM_THREADS = NUM_WARPS * 32;
 
-    //预计算常量; 为了和SDPA同步, scale已经作为入口参数, 而不需要在内部计算
-    //const double scale_factor = 1.0 / sqrt(double(head_dim));//保留精度,采用double
-    const double scale_factor = double(scale);
-
-    //定义一系列临时变量
-    extern __shared__ char shared_mem[];
-    char* ptr = shared_mem;  
-    //计算中间变量,包括S, P(复用为SP), m_prev, m_new, l_prev, l_new; 为保留精度, SP采用double
-    double* SP = reinterpret_cast<double*>(ptr);    // double SP[Br][Bc]
-    ptr += Br * Bc * sizeof(double);
-    float* m_prev = reinterpret_cast<float*>(ptr);  // float m_prev[Br]
-    ptr += Br * sizeof(float);
-    float* m_new = reinterpret_cast<float*>(ptr);   // float m_new[Br] 
-    ptr += Br * sizeof(float);
-    float* l_prev = reinterpret_cast<float*>(ptr);  // float l_prev[Br]
-    ptr += Br * sizeof(float);
-    float* l_new = reinterpret_cast<float*>(ptr);   // float l_new[Br] 
-    ptr += Br * sizeof(float);  
-
-    //原始数据QKV和计算结果O; 全采用float
-    float* Q_sm = reinterpret_cast<float*>(ptr);    // float Q_sm[Br][head_dim] 
-    ptr += Br * head_dim * sizeof(float);  
-    float* K_T_sm = reinterpret_cast<float*>(ptr);  // float K_T_sm[head_dim][Bc]
-    ptr += head_dim * Bc * sizeof(float);
-    float* V_sm = reinterpret_cast<float*>(ptr);    // float V_sm[Br][head_dim] 
-    ptr += Bc * head_dim * sizeof(float);  
-    float* O_sm = reinterpret_cast<float*>(ptr);    // float O_sm[Br][head_dim]
-
-    //定义访问宏
-    #define   SP_AT(y, x)       SP[y * Bc + x]
-    #define   Q_sm_AT(y, x)     Q_sm[y * head_dim + x]
-    #define   K_T_sm_AT(y, x)   K_T_sm[y * Bc + x]
-    #define   V_sm_AT(y, x)     V_sm[y * head_dim + x]
-    #define   O_sm_AT(y, x)     O_sm[y * head_dim + x]
-
-
-    /****************************preparation**************************/
-    int bound_tid_y = ::min(Br, target_seq_len - Br * bid_z);
-
-    const int q_block_local_start = Br * bid_z;
-    const int q_block_local_end = ::min(target_seq_len - 1, q_block_local_start + Br - 1);
-    const int q_block_abs_end = query_start_pos + q_block_local_end;
-
-    //preparation-1: load Qi from GM to SM, and reset Oi to 0
-    //Q[bid_y][Br * bid_z + tid_y][bid_x][*]
-    for(int idx = tid_x; idx < head_dim; idx += blockDim.x){
-        O_sm_AT(tid_y, idx) = 0.0;
-        Q_sm_AT(tid_y, idx) = 0.0;
-        if(tid_y < bound_tid_y){
-            Q_sm_AT(tid_y, idx) = to_float<T>(Q[((((bid_y * target_seq_len) + (Br * bid_z + tid_y)) * q_heads) + bid_x) * head_dim + idx]);
-        }
-    }
-    __syncthreads();
-
-    //preparation-2: reset m_prev to -INFINITY and l_prev to 0
-    if(tid_x == 0){
-        m_prev[tid_y] = -8192.0;
-        l_prev[tid_y] = 0.0;
-    }
-    __syncthreads();
-    /****************************end-of-preparation*************************/
-
-
-    /****************************main-loop**************************/
-    #pragma unroll 4
-    for(int j = 0; j < Tc; ++j){//对于每个K/V分块
-        const int k_block_start = Bc * j;
-        if (is_causal && k_block_start > q_block_abs_end) {
-            // 当前 K block 已经完全位于所有 Q 后面; 因为后续 j 更大，所以后续 K block也一定全部不可见
-            // 因此可以直接 break，而不是 continue; 
-            break;
-        }
-
-        SP_AT(tid_y, tid_x) = -8192.0;
-        __syncthreads();
-        int bound_tid_x = ::min(Bc, src_seq_len - Bc * j);
-    
-        /*bool is_compute = true;//optimization: 分支处理,加速branch-resolving
-        if (is_causal) {
-            if (bid_z < j) {
-                is_compute = false;  // 早期退出情况
-            } else if (bid_z == j) {
-                is_compute = (tid_y >= tid_x);  // 对角线以上
-            }
-        }*/
-
-        const int q_pos = query_start_pos + Br * bid_z + tid_y;
-        const int k_pos = Bc * j + tid_x;
-        bool is_compute = !is_causal || (k_pos <= q_pos);
-
-        //step-1: load Ki, Vi from GM to SM, reset Oi to 0
-        //K[bid_y][Bc * j + tid_y][bid_x / p][*], V[bid_y][Bc * j + tid_y][bid_x / p][*]
-        #pragma unroll
-        for(int idx = tid_x; idx < head_dim; idx += blockDim.x){
-            K_T_sm_AT(idx, tid_y) = 0.0;
-            V_sm_AT(tid_y, idx) = 0.0;
-            if(tid_y < bound_tid_x){//注意这里是bound_tid_x
-                K_T_sm_AT(idx, tid_y) = to_float<T>(K[((((bid_y * src_seq_len) + (Bc * j + tid_y)) * kv_heads) + (bid_x / p)) * head_dim + idx]);
-                V_sm_AT(tid_y, idx) = to_float<T>(V[((((bid_y * src_seq_len) + (Bc * j + tid_y)) * kv_heads) + (bid_x / p)) * head_dim + idx]);
-            }
-        }
-        __syncthreads();
-
-        //step-2: S = Q @ K.T, point-wise
-        if(tid_y < bound_tid_y && tid_x < bound_tid_x){//用于边缘不完整块
-            float val0 = 0.0;//临时sum
-            if(is_compute){
-                #pragma unroll
-                for(int k = 0; k < head_dim; ++k){
-                    val0 += Q_sm_AT(tid_y, k) * K_T_sm_AT(k, tid_x);
-                }
-                SP_AT(tid_y, tid_x) = double(val0) * scale_factor;//必须用double,对精度影响最大的计算步骤
-            }
-        }
-        __syncthreads();
-
-        //step-3: m_new = max(m_prev, rowMax(S))
-        float val1 = float(SP_AT(tid_y, tid_x));
-        val1 = warp_reduce_max(val1);
-        if(tid_x == 0 && tid_y < bound_tid_y){
-            /*double val1 = SP_AT(tid_y, 0);//手动实现非并行求行最大值
-            for(int h = 1; h < Bc; ++h){
-                val1 = (val1 < SP_AT(tid_y, h)) ? SP_AT(tid_y, h) : val1;
-            }*/
-            m_new[tid_y] = (val1 > m_prev[tid_y]) ? val1 : m_prev[tid_y];
-        }
-        __syncthreads();
-
-        //step-4: P = exp(S - m_new), point-wise
-        if(tid_y < bound_tid_y && tid_x < bound_tid_x){
-            if(is_compute){
-                SP_AT(tid_y, tid_x) = myexp<double>(SP_AT(tid_y, tid_x) - double(m_new[tid_y]));
-            }
-            else{
-                SP_AT(tid_y, tid_x) = 0.0;
-            }
-        }
-        else{
-            SP_AT(tid_y, tid_x) = 0.0;
-        }
-        __syncthreads();
-
-        //step-5: l_new = exp(m_prev - m_new) * l_prev + rowSum(P)
-        float val2 = float(SP_AT(tid_y, tid_x));
-        val2 = warp_reduce_sum(val2);
-        float exp_result = myexp<float>(m_prev[tid_y] - m_new[tid_y]);
-        if(tid_x == 0 && tid_y < bound_tid_y){
-            /*double val2 = 0.0;//手动实现非并行求rowSum
-            for(int h = 0; h < Bc; ++h){
-                val2 += SP_AT(tid_y, h);
-            }*/
-            l_new[tid_y] = exp_result * l_prev[tid_y] + val2;
-        }
-        __syncthreads();
-
-        //step-6: O = 1/(exp(m_prev - m_new)) * O + P @ V
-        //if(tid_x < bound_tid_x && tid_y < bound_tid_y){//32路并行计算Oi的每一行
-        // 这里原来有bug: 应该是tid_y部分参与(对应部分行, 即尾部落单的token), 但是tid_x全都需要参与, 所有tid_x均摊处理head_dim
-        // 如果tid_x也是部分参与, 那么就会有周期性的head_dim未参与最终的O更新; 比如只有head_dim 0~3, 32~35, ... 进行了更新
-        if(tid_y < bound_tid_y){//32路并行计算Oi的每一行; 
-            for(int u = tid_x; u < head_dim; u += blockDim.x){
-                float val3 = 0.0;
-                #pragma unroll
-                for(int w = 0; w < Bc; ++w){//val3 += P[tid_y][w] * V[bid_y][Bc * j + w][bid_x / p][u];
-                    val3 += float(SP_AT(tid_y, w)) * V_sm_AT(w, u);
-                }
-                O_sm_AT(tid_y, u) = O_sm_AT(tid_y, u) * exp_result + val3;
-            }
-        }
-        __syncthreads();
-      
-        //step-7: m_prev <- m_new; l_prev <- l_new
-        if (tid_x == 0 && tid_y < bound_tid_y) {//向量更新只使用第1列线程
-            m_prev[tid_y] = m_new[tid_y];
-            l_prev[tid_y] = l_new[tid_y];
-        }
-        __syncthreads();
-
-    }
-    /****************************end-of-main-loop**************************/
-
-    /*****************************post-process****************************/
-    //O(GM) = O/l_prev, aka O_sm /= l_prev and write Oi from SM to GM
-    //O[bid_y][Br * bid_z + tid_y][bid_x][*]
-    #pragma unroll
-    for(int idx = tid_x; idx < head_dim; idx += blockDim.x){
-        if(tid_y < bound_tid_y){
-            O[((((bid_y * target_seq_len) + (Br * bid_z + tid_y)) * q_heads) + bid_x) * head_dim + idx] = from_float<T>(O_sm_AT(tid_y, idx) / float(l_prev[tid_y]));
-        }
-    }
-    __syncthreads();
-    /*****************************end-of-post-process****************************/
-
-    //取消访问宏定义
-    #undef   SP_AT
-    #undef   Q_sm_AT
-    #undef   K_T_sm_AT
-    #undef   V_sm_AT
-    #undef   O_sm_AT
+template <typename T, size_t Br, size_t Bc, size_t Hd, size_t PP_STAGE>
+constexpr size_t shared_memory_bytes() {
+    return sizeof(T) * (Br * Hd + 2 * PP_STAGE * Bc * Hd + Br * Bc)
+         + sizeof(float) * (Br * Bc + 2 * Br * Hd + 4 * Br);
 }
 
+} // namespace fa_detail
 
 
-
-
-
-
-template <typename T>
-void launch_flash_attention_typed(
-    const T* q,
-    const T* k,
-    const T* v,
-    T* out,
+// Q/K/V layout: [B, T, H, D]. The current Python wrapper uses [T,H,D], so B=1.
+// FP16/BF16 use WMMA; FP32 uses a CUDA-Core fallback.
+// QK, softmax statistics, PV accumulation and O accumulation use FP32.
+template <typename T, size_t Br, size_t Bc, size_t Hd, size_t PP_STAGE>
+__global__ void kernel_flash_attention(
     int target_seq_len,
     int src_seq_len,
     int q_heads,
     int kv_heads,
-    int head_dim,
     int query_start_pos,
     float scale,
-    bool is_causal
+    bool is_causal,
+    const T* __restrict__ Q,
+    const T* __restrict__ K,
+    const T* __restrict__ V,
+    T* __restrict__ O
 ) {
-    constexpr int Br = 32;
-    constexpr int Bc = 32;
-
-    const int grid_z = (target_seq_len + Br - 1) / Br;
-    const dim3 block_dim(Bc, Br);
-    const dim3 grid_dim(q_heads, 1, grid_z); // #batch默认为1
-
-    const size_t smem_size =
-        Br * Bc * sizeof(double) +
-        Br * 4 * sizeof(float) +
-        (Br * head_dim * 2 + Bc * head_dim * 2) * sizeof(float);
-
-    CUDA_CHECK(cudaFuncSetAttribute(
-        kernel_flash_attention<T>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize,
-        static_cast<int>(smem_size)
-    ));
-
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream(); //to get the current stream
-    kernel_flash_attention<T><<<grid_dim, block_dim, smem_size, stream>>>(
-        target_seq_len,
-        src_seq_len,
-        q_heads,
-        kv_heads,
-        head_dim,
-        query_start_pos,
-        scale,
-        is_causal,
-        q,
-        k,
-        v,
-        out
+    static_assert(Br % 16 == 0, "Br must be a multiple of 16");
+    static_assert(Bc == 32, "This implementation uses one warp to reduce 32 columns");
+    static_assert(Bc % 16 == 0, "Bc must be a multiple of 16");
+    static_assert(Hd % 16 == 0, "Hd must be a multiple of 16");
+    static_assert(Hd % (16 / sizeof(T)) == 0, "Hd must be divisible by the cp.async vector width");
+    static_assert(Br % fa_detail::NUM_WARPS == 0, "Br must be divisible by 4");
+    static_assert(PP_STAGE >= 2 && PP_STAGE <= 8, "PP_STAGE must be in [2, 8]");
+    static_assert(
+        std::is_same<T, half>::value ||
+        std::is_same<T, __nv_bfloat16>::value ||
+        std::is_same<T, float>::value,
+        "Supported types: half, __nv_bfloat16 and float"
     );
 
+    constexpr int NUM_WARPS = fa_detail::NUM_WARPS;
+    constexpr int NUM_THREADS = fa_detail::NUM_THREADS;
+    constexpr int QK_M_TILES = Br / 16;
+    constexpr int QK_N_TILES = Bc / 16;
+    constexpr int QK_TILES = QK_M_TILES * QK_N_TILES;
+    constexpr int PV_N_TILES = Hd / 16;
+    constexpr int PV_TILES = (Br / 16) * PV_N_TILES;
+    constexpr int ROWS_PER_WARP = Br / NUM_WARPS;
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+
+    const int bid_x = blockIdx.x;
+    const int bid_y = blockIdx.y;
+    const int bid_z = blockIdx.z;
+    const int group_size = q_heads / kv_heads;
+    const int kv_head = bid_x / group_size;
+
+    const int q_block_start = bid_z * static_cast<int>(Br);
+    const int valid_q_rows = min(static_cast<int>(Br), src_seq_len - q_block_start);
+    if (valid_q_rows <= 0) return;
+
+    const int q_abs_end = query_start_pos + q_block_start + valid_q_rows - 1;
+    const int total_kv_tiles = (target_seq_len + static_cast<int>(Bc) - 1) / static_cast<int>(Bc);
+    const int num_kv_tiles = is_causal
+        ? min(total_kv_tiles, q_abs_end / static_cast<int>(Bc) + 1)
+        : total_kv_tiles;
+
+    // Dynamic shared-memory layout. All sections are 16-byte aligned.
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    size_t offset = 0;
+
+    T* Q_sm = reinterpret_cast<T*>(smem_raw + offset);
+    offset += sizeof(T) * Br * Hd;
+
+    T* K_sm = reinterpret_cast<T*>(smem_raw + offset);
+    offset += sizeof(T) * PP_STAGE * Bc * Hd;
+
+    T* V_sm = reinterpret_cast<T*>(smem_raw + offset);
+    offset += sizeof(T) * PP_STAGE * Bc * Hd;
+
+    float* S_sm = reinterpret_cast<float*>(smem_raw + offset);
+    offset += sizeof(float) * Br * Bc;
+
+    T* P_sm = reinterpret_cast<T*>(smem_raw + offset);
+    offset += sizeof(T) * Br * Bc;
+
+    float* PV_sm = reinterpret_cast<float*>(smem_raw + offset);
+    offset += sizeof(float) * Br * Hd;
+
+    float* O_sm = reinterpret_cast<float*>(smem_raw + offset);
+    offset += sizeof(float) * Br * Hd;
+
+    float* m_old = reinterpret_cast<float*>(smem_raw + offset);
+    offset += sizeof(float) * Br;
+
+    float* m_new = reinterpret_cast<float*>(smem_raw + offset);
+    offset += sizeof(float) * Br;
+
+    float* l = reinterpret_cast<float*>(smem_raw + offset);
+    offset += sizeof(float) * Br;
+
+    float* alpha_sm = reinterpret_cast<float*>(smem_raw + offset);
+
+    // Initialize FP32 output/statistics while Q/K/V are asynchronously loaded.
+    for (int idx = tid; idx < static_cast<int>(Br * Hd); idx += NUM_THREADS) O_sm[idx] = 0.0f;
+    if (tid < static_cast<int>(Br)) {
+        m_old[tid] = -CUDART_INF_F;
+        m_new[tid] = -CUDART_INF_F;
+        l[tid] = 0.0f;
+        alpha_sm[tid] = 0.0f;
+    }
+
+    // Current C ABI launches batch=1; retaining the batch offset keeps the kernel layout general.
+    const T* Q_batch = Q + static_cast<size_t>(bid_y) * src_seq_len * q_heads * Hd;
+    const T* K_batch = K + static_cast<size_t>(bid_y) * target_seq_len * kv_heads * Hd;
+    const T* V_batch = V + static_cast<size_t>(bid_y) * target_seq_len * kv_heads * Hd;
+
+    // ------------------------------ Prologue ------------------------------
+    cooperative_load_2d<T, 16>(
+        Q_sm, Q_batch,
+        src_seq_len, q_heads * static_cast<int>(Hd),
+        q_block_start, bid_x * static_cast<int>(Hd),
+        Br, Hd
+    );
+    commit_group();
+
+    // Preload the first PP_STAGE-1 KV tiles into distinct shared-memory stages.
+    for (int s = 0; s < static_cast<int>(PP_STAGE - 1) && s < num_kv_tiles; ++s) {
+        const int k_start = s * static_cast<int>(Bc);
+        cooperative_load_2d<T, 16>(
+            K_sm + s * Bc * Hd, K_batch,
+            target_seq_len, kv_heads * static_cast<int>(Hd),
+            k_start, kv_head * static_cast<int>(Hd),
+            Bc, Hd
+        );
+        cooperative_load_2d<T, 16>(
+            V_sm + s * Bc * Hd, V_batch,
+            target_seq_len, kv_heads * static_cast<int>(Hd),
+            k_start, kv_head * static_cast<int>(Hd),
+            Bc, Hd
+        );
+        commit_group();
+    }
+
+    wait_group<0>();
+    __syncthreads();
+
+    // ------------------------------ Mainloop ------------------------------
+    for (int kv_iter = 0; kv_iter < num_kv_tiles; ++kv_iter) {
+        const int prefetch_iter = kv_iter + static_cast<int>(PP_STAGE) - 1;
+        const bool has_prefetch = prefetch_iter < num_kv_tiles;
+
+        // Stage 0: prefetch the future K/V tile into the free ring-buffer slot.
+        if (has_prefetch) {
+            const int prefetch_stage = prefetch_iter % static_cast<int>(PP_STAGE);
+            const int k_start = prefetch_iter * static_cast<int>(Bc);
+            cooperative_load_2d<T, 16>(
+                K_sm + prefetch_stage * Bc * Hd, K_batch,
+                target_seq_len, kv_heads * static_cast<int>(Hd),
+                k_start, kv_head * static_cast<int>(Hd),
+                Bc, Hd
+            );
+            cooperative_load_2d<T, 16>(
+                V_sm + prefetch_stage * Bc * Hd, V_batch,
+                target_seq_len, kv_heads * static_cast<int>(Hd),
+                k_start, kv_head * static_cast<int>(Hd),
+                Bc, Hd
+            );
+            commit_group();
+        }
+
+        const int cur_stage = kv_iter % static_cast<int>(PP_STAGE);
+        T* K_cur = K_sm + cur_stage * Bc * Hd;
+        T* V_cur = V_sm + cur_stage * Bc * Hd;
+
+        // Stage 1a: S = Q @ K^T. FP16/BF16 use WMMA with FP32 accumulation.
+        if constexpr (std::is_same<T, float>::value) {
+            for (int idx = tid; idx < static_cast<int>(Br * Bc); idx += NUM_THREADS) {
+                const int row = idx / static_cast<int>(Bc);
+                const int col = idx % static_cast<int>(Bc);
+                float sum = 0.0f;
+                for (int d = 0; d < static_cast<int>(Hd); ++d) {
+                    sum = fmaf(Q_sm[row * Hd + d], K_cur[col * Hd + d], sum);
+                }
+                S_sm[idx] = sum;
+            }
+        } else {
+            for (int tile = warp_id; tile < QK_TILES; tile += NUM_WARPS) {
+                const int warp_m = tile / QK_N_TILES;
+                const int warp_n = tile % QK_N_TILES;
+
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, T, wmma::row_major> q_frag;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, T, wmma::col_major> k_frag;
+                wmma::fragment<wmma::accumulator, 16, 16, 16, float> s_frag;
+                wmma::fill_fragment(s_frag, 0.0f);
+
+                for (int kk = 0; kk < static_cast<int>(Hd); kk += 16) {
+                    wmma::load_matrix_sync(q_frag, Q_sm + warp_m * 16 * Hd + kk, Hd);
+                    // K is row-major [Bc,Hd], interpreted as column-major K^T [Hd,Bc].
+                    wmma::load_matrix_sync(k_frag, K_cur + warp_n * 16 * Hd + kk, Hd);
+                    wmma::mma_sync(s_frag, q_frag, k_frag, s_frag);
+                }
+
+                wmma::store_matrix_sync(
+                    S_sm + warp_m * 16 * Bc + warp_n * 16,
+                    s_frag, Bc, wmma::mem_row_major
+                );
+            }
+        }
+        __syncthreads();
+
+        // Stage 1b: scale + causal mask + online softmax.
+        // One warp handles ROWS_PER_WARP rows; lane_id maps to one K column.
+        const int kv_block_start = kv_iter * static_cast<int>(Bc);
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            const int row = warp_id * ROWS_PER_WARP + r;
+
+            if (row >= valid_q_rows) {
+                P_sm[row * Bc + lane_id] = from_float<T>(0.0f);
+                if (lane_id == 0) {
+                    m_new[row] = m_old[row];
+                    alpha_sm[row] = 0.0f;
+                }
+                continue;
+            }
+
+            const int q_abs_pos = query_start_pos + q_block_start + row;
+            const int k_abs_pos = kv_block_start + lane_id;
+            const bool keep = (k_abs_pos < target_seq_len) &&
+                              (!is_causal || (k_abs_pos <= q_abs_pos));
+
+            float score = S_sm[row * Bc + lane_id] * scale;
+            if (!keep) score = -CUDART_INF_F;
+
+            float row_max = warp_reduce_max(score);
+            row_max = __shfl_sync(0xffffffff, row_max, 0);
+
+            const float new_m = fmaxf(m_old[row], row_max);
+            const float alpha = expf(m_old[row] - new_m);
+            const float p = keep ? expf(score - new_m) : 0.0f;
+            const float row_sum = warp_reduce_sum(p);
+
+            P_sm[row * Bc + lane_id] = from_float<T>(p);
+            if (lane_id == 0) {
+                m_new[row] = new_m;
+                alpha_sm[row] = alpha;
+                l[row] = alpha * l[row] + row_sum;
+            }
+        }
+        __syncthreads();
+
+        // Stage 1c: PV = P @ V. Softmax arithmetic stays FP32;
+        // P is converted to T only for the Tensor Core operand.
+        if constexpr (std::is_same<T, float>::value) {
+            for (int idx = tid; idx < static_cast<int>(Br * Hd); idx += NUM_THREADS) {
+                const int row = idx / static_cast<int>(Hd);
+                const int col = idx % static_cast<int>(Hd);
+                float sum = 0.0f;
+                for (int k = 0; k < static_cast<int>(Bc); ++k) {
+                    sum = fmaf(P_sm[row * Bc + k], V_cur[k * Hd + col], sum);
+                }
+                PV_sm[idx] = sum;
+            }
+        } else {
+            for (int tile = warp_id; tile < PV_TILES; tile += NUM_WARPS) {
+                const int warp_m = tile / PV_N_TILES;
+                const int warp_n = tile % PV_N_TILES;
+
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, T, wmma::row_major> p_frag;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, T, wmma::row_major> v_frag;
+                wmma::fragment<wmma::accumulator, 16, 16, 16, float> pv_frag;
+                wmma::fill_fragment(pv_frag, 0.0f);
+
+                for (int kk = 0; kk < static_cast<int>(Bc); kk += 16) {
+                    wmma::load_matrix_sync(p_frag, P_sm + warp_m * 16 * Bc + kk, Bc);
+                    wmma::load_matrix_sync(v_frag, V_cur + kk * Hd + warp_n * 16, Hd);
+                    wmma::mma_sync(pv_frag, p_frag, v_frag, pv_frag);
+                }
+
+                wmma::store_matrix_sync(
+                    PV_sm + warp_m * 16 * Hd + warp_n * 16,
+                    pv_frag, Hd, wmma::mem_row_major
+                );
+            }
+        }
+        __syncthreads();
+
+        // Stage 1d: O = alpha * O + PV, all in FP32.
+        for (int idx = tid; idx < static_cast<int>(Br * Hd); idx += NUM_THREADS) {
+            const int row = idx / static_cast<int>(Hd);
+            if (row < valid_q_rows) O_sm[idx] = alpha_sm[row] * O_sm[idx] + PV_sm[idx];
+        }
+        if (tid < static_cast<int>(Br)) m_old[tid] = m_new[tid];
+
+        // Wait for the next stage. Drain all groups when no more prefetches are issued.
+        if (has_prefetch) {
+            wait_group<static_cast<int>(PP_STAGE) - 2>();
+        } else {
+            wait_group<0>();
+        }
+        // Also guarantees all warps have finished consuming the current K/V buffer
+        // before its ring-buffer slot is reused.
+        __syncthreads();
+    }
+
+    // ------------------------------ Epilogue ------------------------------
+    for (int idx = tid; idx < static_cast<int>(Br * Hd); idx += NUM_THREADS) {
+        const int row = idx / static_cast<int>(Hd);
+        const int col = idx % static_cast<int>(Hd);
+        if (row < valid_q_rows) {
+            const int q_token = q_block_start + row;
+            const float out = O_sm[idx] / l[row];
+            O[((bid_y * src_seq_len + q_token) * q_heads + bid_x) * Hd + col] = from_float<T>(out);
+        }
+    }
+}
+
+
+template <typename T, size_t Br = 32, size_t Bc = 32, size_t Hd = 128, size_t PP_STAGE = 2>
+void launch_flash_attention_kernel(
+    const T* Q,
+    const T* K,
+    const T* V,
+    T* O,
+    int target_seq_len,
+    int src_seq_len,
+    int q_heads,
+    int kv_heads,
+    int query_start_pos,
+    float scale,
+    bool is_causal,
+    cudaStream_t stream
+) {
+    constexpr size_t smem_bytes = fa_detail::shared_memory_bytes<T, Br, Bc, Hd, PP_STAGE>();
+    const dim3 grid(q_heads, 1, (src_seq_len + static_cast<int>(Br) - 1) / static_cast<int>(Br));
+
+    CUDA_CHECK(cudaFuncSetAttribute(
+        kernel_flash_attention<T, Br, Bc, Hd, PP_STAGE>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(smem_bytes)
+    ));
+
+    kernel_flash_attention<T, Br, Bc, Hd, PP_STAGE>
+        <<<grid, fa_detail::NUM_THREADS, smem_bytes, stream>>>(
+            target_seq_len, src_seq_len, q_heads, kv_heads,
+            query_start_pos, scale, is_causal, Q, K, V, O
+        );
     CUDA_CHECK(cudaGetLastError());
 }
 
 
-// 在python环境下, 由于dtype是运行时决定的而非编译器决定, 因此这里无法使用模板参数, 而只能动态传参dtype_code
+// Drop-in replacement for the previous C ABI.
+// dtype_code: 0=FP16, 1=BF16, 2=FP32. Current Python tensors are [T,H,D], so B=1.
 extern "C" void flash_attention_forward_cuda(
     const void* q,
     const void* k,
@@ -308,65 +391,49 @@ extern "C" void flash_attention_forward_cuda(
     float scale,
     bool is_causal
 ) {
-    if (dtype_code == 0) {
-        launch_flash_attention_typed<half>(
-            static_cast<const half*>(q),
-            static_cast<const half*>(k),
-            static_cast<const half*>(v),
-            static_cast<half*>(out),
-            target_seq_len,
-            src_seq_len,
-            q_heads,
-            kv_heads,
-            head_dim,
-            query_start_pos,
-            scale,
-            is_causal
-        );
-        return;
+    if (target_seq_len <= 0 || src_seq_len <= 0 || q_heads <= 0 || kv_heads <= 0) {
+        throw std::runtime_error("Invalid FlashAttention dimensions.");
+    }
+    if (q_heads % kv_heads != 0) throw std::runtime_error("q_heads must be divisible by kv_heads.");
+    if (head_dim != 128) throw std::runtime_error("This kernel is instantiated for head_dim=128.");
+    if (query_start_pos < 0 || query_start_pos + src_seq_len > target_seq_len) {
+        throw std::runtime_error("Invalid query range.");
     }
 
-    if (dtype_code == 1) {
-        launch_flash_attention_typed<__nv_bfloat16>(
-            static_cast<const __nv_bfloat16*>(q),
-            static_cast<const __nv_bfloat16*>(k),
-            static_cast<const __nv_bfloat16*>(v),
-            static_cast<__nv_bfloat16*>(out),
-            target_seq_len,
-            src_seq_len,
-            q_heads,
-            kv_heads,
-            head_dim,
-            query_start_pos,
-            scale,
-            is_causal
-        );
-        return;
-    }
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
-    if (dtype_code == 2) {
-        launch_flash_attention_typed<float>(
-            static_cast<const float*>(q),
-            static_cast<const float*>(k),
-            static_cast<const float*>(v),
-            static_cast<float*>(out),
-            target_seq_len,
-            src_seq_len,
-            q_heads,
-            kv_heads,
-            head_dim,
-            query_start_pos,
-            scale,
-            is_causal
-        );
-        return;
-    }
+    switch (dtype_code) {
+        case 0:
+            launch_flash_attention_kernel<half, 32, 32, 128, 2>(
+                static_cast<const half*>(q), static_cast<const half*>(k),
+                static_cast<const half*>(v), static_cast<half*>(out),
+                target_seq_len, src_seq_len, q_heads, kv_heads,
+                query_start_pos, scale, is_causal, stream
+            );
+            break;
 
-    throw std::runtime_error("unsupported dtype_code");
+        case 1:
+            launch_flash_attention_kernel<__nv_bfloat16, 32, 32, 128, 2>(
+                static_cast<const __nv_bfloat16*>(q), static_cast<const __nv_bfloat16*>(k),
+                static_cast<const __nv_bfloat16*>(v), static_cast<__nv_bfloat16*>(out),
+                target_seq_len, src_seq_len, q_heads, kv_heads,
+                query_start_pos, scale, is_causal, stream
+            );
+            break;
+
+        case 2:
+            launch_flash_attention_kernel<float, 32, 32, 128, 2>(
+                static_cast<const float*>(q), static_cast<const float*>(k),
+                static_cast<const float*>(v), static_cast<float*>(out),
+                target_seq_len, src_seq_len, q_heads, kv_heads,
+                query_start_pos, scale, is_causal, stream
+            );
+            break;
+
+        default:
+            throw std::runtime_error("Unsupported FlashAttention dtype_code.");
+    }
 }
-
-
-
 
 
 
