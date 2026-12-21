@@ -9,8 +9,8 @@ extern "C" void flash_attention_forward_cuda(
     const void* v,
     void* out,
     int dtype_code,
-    int target_seq_len,
-    int src_seq_len,
+    int kv_seq_len,
+    int q_seq_len,
     int q_heads,
     int kv_heads,
     int head_dim,
@@ -50,14 +50,14 @@ torch::Tensor flash_attention_forward(
     TORCH_CHECK(k.is_contiguous(), "k must be contiguous");
     TORCH_CHECK(v.is_contiguous(), "v must be contiguous");
 
-    const int64_t tq = q.size(0);
-    const int64_t tk = k.size(0);
+    const int64_t q_seq_len = q.size(0);
+    const int64_t kv_seq_len = k.size(0);
 
-    TORCH_CHECK(tq > 0, "Tq must be positive");
-    TORCH_CHECK(tk > 0, "Tk must be positive");
+    TORCH_CHECK(q_seq_len > 0, "Tq must be positive");
+    TORCH_CHECK(kv_seq_len > 0, "Tk must be positive");
     TORCH_CHECK(query_start_pos >= 0, "query_start_pos must be non-negative");
     TORCH_CHECK(
-        query_start_pos + tq <= tk,
+        query_start_pos + q_seq_len <= kv_seq_len,
         "query range must be covered by K/V history"
     );
 
@@ -81,8 +81,8 @@ torch::Tensor flash_attention_forward(
         v.data_ptr(),
         out.data_ptr(),
         dtype_code,
-        static_cast<int>(tq),
-        static_cast<int>(tk),
+        static_cast<int>(kv_seq_len),
+        static_cast<int>(q_seq_len),
         static_cast<int>(q.size(1)),
         static_cast<int>(k.size(1)),
         static_cast<int>(q.size(2)),

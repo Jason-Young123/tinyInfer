@@ -4,8 +4,8 @@
 //对应flash attention v2原文算法, block采用三维布局
 template <typename T>
 __global__ void kernel_flash_attention( 
-    int target_seq_len, 
-    int src_seq_len, 
+    int q_seq_len, 
+    int kv_seq_len, 
     int q_heads, 
     int kv_heads, 
     int head_dim, 
@@ -30,7 +30,7 @@ __global__ void kernel_flash_attention(
     const int p = q_heads / kv_heads;//计算比例系数
     const int Br = blockDim.y;//Q纵向每块大小, 默认为32 (RTX 5090)
     const int Bc = blockDim.x;//K/V纵向分块大小, 默认为32
-    const int Tc = (src_seq_len + Bc - 1) / Bc;//对应原始论文中K/V纵向分块数Tc,其中Bc = 32
+    const int Tc = (kv_seq_len + Bc - 1) / Bc;//对应原始论文中K/V纵向分块数Tc,其中Bc = 32
 
     //预计算常量; 为了和SDPA同步, scale已经作为入口参数, 而不需要在内部计算
     //const double scale_factor = 1.0 / sqrt(double(head_dim));//保留精度,采用double
@@ -69,10 +69,10 @@ __global__ void kernel_flash_attention(
 
 
     /****************************preparation**************************/
-    int bound_tid_y = ::min(Br, target_seq_len - Br * bid_z);
+    int bound_tid_y = ::min(Br, q_seq_len - Br * bid_z);
 
     const int q_block_local_start = Br * bid_z;
-    const int q_block_local_end = ::min(target_seq_len - 1, q_block_local_start + Br - 1);
+    const int q_block_local_end = ::min(q_seq_len - 1, q_block_local_start + Br - 1);
     const int q_block_abs_end = query_start_pos + q_block_local_end;
 
     //preparation-1: load Qi from GM to SM, and reset Oi to 0
@@ -81,7 +81,7 @@ __global__ void kernel_flash_attention(
         O_sm_AT(tid_y, idx) = 0.0;
         Q_sm_AT(tid_y, idx) = 0.0;
         if(tid_y < bound_tid_y){
-            Q_sm_AT(tid_y, idx) = to_float<T>(Q[((((bid_y * target_seq_len) + (Br * bid_z + tid_y)) * q_heads) + bid_x) * head_dim + idx]);
+            Q_sm_AT(tid_y, idx) = to_float<T>(Q[((((bid_y * q_seq_len) + (Br * bid_z + tid_y)) * q_heads) + bid_x) * head_dim + idx]);
         }
     }
     __syncthreads();
@@ -107,7 +107,7 @@ __global__ void kernel_flash_attention(
 
         SP_AT(tid_y, tid_x) = -8192.0;
         __syncthreads();
-        int bound_tid_x = ::min(Bc, src_seq_len - Bc * j);
+        int bound_tid_x = ::min(Bc, kv_seq_len - Bc * j);
     
         /*bool is_compute = true;//optimization: 分支处理,加速branch-resolving
         if (is_causal) {
@@ -129,8 +129,8 @@ __global__ void kernel_flash_attention(
             K_T_sm_AT(idx, tid_y) = 0.0;
             V_sm_AT(tid_y, idx) = 0.0;
             if(tid_y < bound_tid_x){//注意这里是bound_tid_x
-                K_T_sm_AT(idx, tid_y) = to_float<T>(K[((((bid_y * src_seq_len) + (Bc * j + tid_y)) * kv_heads) + (bid_x / p)) * head_dim + idx]);
-                V_sm_AT(tid_y, idx) = to_float<T>(V[((((bid_y * src_seq_len) + (Bc * j + tid_y)) * kv_heads) + (bid_x / p)) * head_dim + idx]);
+                K_T_sm_AT(idx, tid_y) = to_float<T>(K[((((bid_y * kv_seq_len) + (Bc * j + tid_y)) * kv_heads) + (bid_x / p)) * head_dim + idx]);
+                V_sm_AT(tid_y, idx) = to_float<T>(V[((((bid_y * kv_seq_len) + (Bc * j + tid_y)) * kv_heads) + (bid_x / p)) * head_dim + idx]);
             }
         }
         __syncthreads();
@@ -219,7 +219,7 @@ __global__ void kernel_flash_attention(
     #pragma unroll
     for(int idx = tid_x; idx < head_dim; idx += blockDim.x){
         if(tid_y < bound_tid_y){
-            O[((((bid_y * target_seq_len) + (Br * bid_z + tid_y)) * q_heads) + bid_x) * head_dim + idx] = from_float<T>(O_sm_AT(tid_y, idx) / float(l_prev[tid_y]));
+            O[((((bid_y * q_seq_len) + (Br * bid_z + tid_y)) * q_heads) + bid_x) * head_dim + idx] = from_float<T>(O_sm_AT(tid_y, idx) / float(l_prev[tid_y]));
         }
     }
     __syncthreads();
@@ -245,8 +245,8 @@ void launch_flash_attention_typed(
     const T* k,
     const T* v,
     T* out,
-    int target_seq_len,
-    int src_seq_len,
+    int q_seq_len,
+    int kv_seq_len,
     int q_heads,
     int kv_heads,
     int head_dim,
@@ -257,7 +257,7 @@ void launch_flash_attention_typed(
     constexpr int Br = 32;
     constexpr int Bc = 32;
 
-    const int grid_z = (target_seq_len + Br - 1) / Br;
+    const int grid_z = (q_seq_len + Br - 1) / Br;
     const dim3 block_dim(Bc, Br);
     const dim3 grid_dim(q_heads, 1, grid_z); // #batch默认为1
 
@@ -274,8 +274,8 @@ void launch_flash_attention_typed(
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(); //to get the current stream
     kernel_flash_attention<T><<<grid_dim, block_dim, smem_size, stream>>>(
-        target_seq_len,
-        src_seq_len,
+        q_seq_len,
+        kv_seq_len,
         q_heads,
         kv_heads,
         head_dim,
@@ -299,8 +299,8 @@ extern "C" void flash_attention_forward_cuda(
     const void* v,
     void* out,
     int dtype_code,
-    int target_seq_len,
-    int src_seq_len,
+    int q_seq_len,
+    int kv_seq_len,
     int q_heads,
     int kv_heads,
     int head_dim,
@@ -314,8 +314,8 @@ extern "C" void flash_attention_forward_cuda(
             static_cast<const half*>(k),
             static_cast<const half*>(v),
             static_cast<half*>(out),
-            target_seq_len,
-            src_seq_len,
+            q_seq_len,
+            kv_seq_len,
             q_heads,
             kv_heads,
             head_dim,
@@ -332,8 +332,8 @@ extern "C" void flash_attention_forward_cuda(
             static_cast<const __nv_bfloat16*>(k),
             static_cast<const __nv_bfloat16*>(v),
             static_cast<__nv_bfloat16*>(out),
-            target_seq_len,
-            src_seq_len,
+            q_seq_len,
+            kv_seq_len,
             q_heads,
             kv_heads,
             head_dim,
@@ -350,8 +350,8 @@ extern "C" void flash_attention_forward_cuda(
             static_cast<const float*>(k),
             static_cast<const float*>(v),
             static_cast<float*>(out),
-            target_seq_len,
-            src_seq_len,
+            q_seq_len,
+            kv_seq_len,
             q_heads,
             kv_heads,
             head_dim,

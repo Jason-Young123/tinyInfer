@@ -35,8 +35,8 @@ constexpr size_t shared_memory_bytes() {
 // QK, softmax statistics, PV accumulation and O accumulation use FP32.
 template <typename T, size_t Br, size_t Bc, size_t Hd, size_t PP_STAGE>
 __global__ void kernel_flash_attention(
-    int target_seq_len,
-    int src_seq_len,
+    int kv_seq_len,
+    int q_seq_len,
     int q_heads,
     int kv_heads,
     int query_start_pos,
@@ -81,11 +81,11 @@ __global__ void kernel_flash_attention(
     const int kv_head = bid_x / group_size;
 
     const int q_block_start = bid_z * static_cast<int>(Br);
-    const int valid_q_rows = min(static_cast<int>(Br), src_seq_len - q_block_start);
+    const int valid_q_rows = min(static_cast<int>(Br), q_seq_len - q_block_start);
     if (valid_q_rows <= 0) return;
 
     const int q_abs_end = query_start_pos + q_block_start + valid_q_rows - 1;
-    const int total_kv_tiles = (target_seq_len + static_cast<int>(Bc) - 1) / static_cast<int>(Bc);
+    const int total_kv_tiles = (kv_seq_len + static_cast<int>(Bc) - 1) / static_cast<int>(Bc);
     const int num_kv_tiles = is_causal
         ? min(total_kv_tiles, q_abs_end / static_cast<int>(Bc) + 1)
         : total_kv_tiles;
@@ -136,14 +136,14 @@ __global__ void kernel_flash_attention(
     }
 
     // Current C ABI launches batch=1; retaining the batch offset keeps the kernel layout general.
-    const T* Q_batch = Q + static_cast<size_t>(bid_y) * src_seq_len * q_heads * Hd;
-    const T* K_batch = K + static_cast<size_t>(bid_y) * target_seq_len * kv_heads * Hd;
-    const T* V_batch = V + static_cast<size_t>(bid_y) * target_seq_len * kv_heads * Hd;
+    const T* Q_batch = Q + static_cast<size_t>(bid_y) * q_seq_len * q_heads * Hd;
+    const T* K_batch = K + static_cast<size_t>(bid_y) * kv_seq_len * kv_heads * Hd;
+    const T* V_batch = V + static_cast<size_t>(bid_y) * kv_seq_len * kv_heads * Hd;
 
     // ------------------------------ Prologue ------------------------------
     cooperative_load_2d<T, 16>(
         Q_sm, Q_batch,
-        src_seq_len, q_heads * static_cast<int>(Hd),
+        q_seq_len, q_heads * static_cast<int>(Hd),
         q_block_start, bid_x * static_cast<int>(Hd),
         Br, Hd
     );
@@ -154,13 +154,13 @@ __global__ void kernel_flash_attention(
         const int k_start = s * static_cast<int>(Bc);
         cooperative_load_2d<T, 16>(
             K_sm + s * Bc * Hd, K_batch,
-            target_seq_len, kv_heads * static_cast<int>(Hd),
+            kv_seq_len, kv_heads * static_cast<int>(Hd),
             k_start, kv_head * static_cast<int>(Hd),
             Bc, Hd
         );
         cooperative_load_2d<T, 16>(
             V_sm + s * Bc * Hd, V_batch,
-            target_seq_len, kv_heads * static_cast<int>(Hd),
+            kv_seq_len, kv_heads * static_cast<int>(Hd),
             k_start, kv_head * static_cast<int>(Hd),
             Bc, Hd
         );
@@ -181,13 +181,13 @@ __global__ void kernel_flash_attention(
             const int k_start = prefetch_iter * static_cast<int>(Bc);
             cooperative_load_2d<T, 16>(
                 K_sm + prefetch_stage * Bc * Hd, K_batch,
-                target_seq_len, kv_heads * static_cast<int>(Hd),
+                kv_seq_len, kv_heads * static_cast<int>(Hd),
                 k_start, kv_head * static_cast<int>(Hd),
                 Bc, Hd
             );
             cooperative_load_2d<T, 16>(
                 V_sm + prefetch_stage * Bc * Hd, V_batch,
-                target_seq_len, kv_heads * static_cast<int>(Hd),
+                kv_seq_len, kv_heads * static_cast<int>(Hd),
                 k_start, kv_head * static_cast<int>(Hd),
                 Bc, Hd
             );
@@ -251,7 +251,7 @@ __global__ void kernel_flash_attention(
 
             const int q_abs_pos = query_start_pos + q_block_start + row;
             const int k_abs_pos = kv_block_start + lane_id;
-            const bool keep = (k_abs_pos < target_seq_len) &&
+            const bool keep = (k_abs_pos < kv_seq_len) &&
                               (!is_causal || (k_abs_pos <= q_abs_pos));
 
             float score = S_sm[row * Bc + lane_id] * scale;
@@ -335,7 +335,7 @@ __global__ void kernel_flash_attention(
         if (row < valid_q_rows) {
             const int q_token = q_block_start + row;
             const float out = O_sm[idx] / l[row];
-            O[((bid_y * src_seq_len + q_token) * q_heads + bid_x) * Hd + col] = from_float<T>(out);
+            O[((bid_y * q_seq_len + q_token) * q_heads + bid_x) * Hd + col] = from_float<T>(out);
         }
     }
 }
@@ -347,8 +347,8 @@ void launch_flash_attention_kernel(
     const T* K,
     const T* V,
     T* O,
-    int target_seq_len,
-    int src_seq_len,
+    int kv_seq_len,
+    int q_seq_len,
     int q_heads,
     int kv_heads,
     int query_start_pos,
@@ -357,7 +357,7 @@ void launch_flash_attention_kernel(
     cudaStream_t stream
 ) {
     constexpr size_t smem_bytes = fa_detail::shared_memory_bytes<T, Br, Bc, Hd, PP_STAGE>();
-    const dim3 grid(q_heads, 1, (src_seq_len + static_cast<int>(Br) - 1) / static_cast<int>(Br));
+    const dim3 grid(q_heads, 1, (q_seq_len + static_cast<int>(Br) - 1) / static_cast<int>(Br));
 
     CUDA_CHECK(cudaFuncSetAttribute(
         kernel_flash_attention<T, Br, Bc, Hd, PP_STAGE>,
@@ -367,7 +367,7 @@ void launch_flash_attention_kernel(
 
     kernel_flash_attention<T, Br, Bc, Hd, PP_STAGE>
         <<<grid, fa_detail::NUM_THREADS, smem_bytes, stream>>>(
-            target_seq_len, src_seq_len, q_heads, kv_heads,
+            kv_seq_len, q_seq_len, q_heads, kv_heads,
             query_start_pos, scale, is_causal, Q, K, V, O
         );
     CUDA_CHECK(cudaGetLastError());
@@ -382,8 +382,8 @@ extern "C" void flash_attention_forward_cuda(
     const void* v,
     void* out,
     int dtype_code,
-    int target_seq_len,
-    int src_seq_len,
+    int kv_seq_len,
+    int q_seq_len,
     int q_heads,
     int kv_heads,
     int head_dim,
@@ -391,12 +391,12 @@ extern "C" void flash_attention_forward_cuda(
     float scale,
     bool is_causal
 ) {
-    if (target_seq_len <= 0 || src_seq_len <= 0 || q_heads <= 0 || kv_heads <= 0) {
+    if (kv_seq_len <= 0 || q_seq_len <= 0 || q_heads <= 0 || kv_heads <= 0) {
         throw std::runtime_error("Invalid FlashAttention dimensions.");
     }
     if (q_heads % kv_heads != 0) throw std::runtime_error("q_heads must be divisible by kv_heads.");
     if (head_dim != 128) throw std::runtime_error("This kernel is instantiated for head_dim=128.");
-    if (query_start_pos < 0 || query_start_pos + src_seq_len > target_seq_len) {
+    if (query_start_pos < 0 || query_start_pos + q_seq_len > kv_seq_len) {
         throw std::runtime_error("Invalid query range.");
     }
 
@@ -407,7 +407,7 @@ extern "C" void flash_attention_forward_cuda(
             launch_flash_attention_kernel<half, 32, 32, 128, 2>(
                 static_cast<const half*>(q), static_cast<const half*>(k),
                 static_cast<const half*>(v), static_cast<half*>(out),
-                target_seq_len, src_seq_len, q_heads, kv_heads,
+                kv_seq_len, q_seq_len, q_heads, kv_heads,
                 query_start_pos, scale, is_causal, stream
             );
             break;
@@ -416,7 +416,7 @@ extern "C" void flash_attention_forward_cuda(
             launch_flash_attention_kernel<__nv_bfloat16, 32, 32, 128, 2>(
                 static_cast<const __nv_bfloat16*>(q), static_cast<const __nv_bfloat16*>(k),
                 static_cast<const __nv_bfloat16*>(v), static_cast<__nv_bfloat16*>(out),
-                target_seq_len, src_seq_len, q_heads, kv_heads,
+                kv_seq_len, q_seq_len, q_heads, kv_heads,
                 query_start_pos, scale, is_causal, stream
             );
             break;
@@ -425,7 +425,7 @@ extern "C" void flash_attention_forward_cuda(
             launch_flash_attention_kernel<float, 32, 32, 128, 2>(
                 static_cast<const float*>(q), static_cast<const float*>(k),
                 static_cast<const float*>(v), static_cast<float*>(out),
-                target_seq_len, src_seq_len, q_heads, kv_heads,
+                kv_seq_len, q_seq_len, q_heads, kv_heads,
                 query_start_pos, scale, is_causal, stream
             );
             break;
