@@ -1,5 +1,8 @@
 #include <torch/extension.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <cstdint>
+#include <climits>
+#include <cmath>
 
 
 /**************************** defined in: flash_attention.cu ****************************/
@@ -95,6 +98,134 @@ torch::Tensor flash_attention_forward(
 }
 
 
+
+
+
+/**************************** defined in: flash_attention_paged.cu ****************************/
+extern "C" void flash_attention_paged_forward_cuda(
+    const void* q,
+    const void* k_cache,
+    const void* v_cache,
+    const int* table,
+    void* out,
+    int dtype_code,
+    int context_len,
+    int q_len,
+    int q_heads,
+    int kv_heads,
+    int num_pages,
+    int page_size,
+    float scale,
+    bool is_causal
+);
+
+// python端最终调用的函数
+torch::Tensor flash_attention_paged_forward(
+    torch::Tensor q,
+    torch::Tensor k_cache,
+    torch::Tensor v_cache,
+    torch::Tensor block_table,
+    int64_t context_len,
+    int64_t kvcache_block_size,
+    double scale,
+    bool is_causal
+) {
+    TORCH_CHECK(q.is_cuda(), "q must be a CUDA tensor");
+    TORCH_CHECK(k_cache.is_cuda(), "k_cache must be a CUDA tensor");
+    TORCH_CHECK(v_cache.is_cuda(), "v_cache must be a CUDA tensor");
+    TORCH_CHECK(block_table.is_cuda(), "block_table must be a CUDA tensor");
+
+    TORCH_CHECK(q.device() == k_cache.device(), "q/k_cache must be on the same device");
+    TORCH_CHECK(q.device() == v_cache.device(), "q/v_cache must be on the same device");
+    TORCH_CHECK(q.device() == block_table.device(), "q/block_table must be on the same device");
+
+    TORCH_CHECK(q.dim() == 3, "q must have shape [Tq, Hq, D]");
+    TORCH_CHECK(k_cache.dim() == 4, "k_cache must have shape [num_pages, page_size, Hkv, D]");
+    TORCH_CHECK(v_cache.dim() == 4, "v_cache must have shape [num_pages, page_size, Hkv, D]");
+    TORCH_CHECK(block_table.dim() == 1, "block_table must be 1-D");
+
+    TORCH_CHECK(k_cache.sizes() == v_cache.sizes(), "k_cache/v_cache shape mismatch");
+    TORCH_CHECK(q.size(2) == k_cache.size(3), "q/k_cache head_dim mismatch");
+    TORCH_CHECK(q.size(2) == 128, "head_dim must be 128");
+    TORCH_CHECK(q.size(1) > 0, "Hq must be positive");
+    TORCH_CHECK(k_cache.size(2) > 0, "Hkv must be positive");
+    TORCH_CHECK(q.size(1) % k_cache.size(2) == 0, "Hq must be divisible by Hkv");
+    TORCH_CHECK(k_cache.size(1) == kvcache_block_size, "kvcache_block_size does not match cache shape");
+
+    TORCH_CHECK(q.scalar_type() == k_cache.scalar_type(), "q/k_cache dtype mismatch");
+    TORCH_CHECK(q.scalar_type() == v_cache.scalar_type(), "q/v_cache dtype mismatch");
+    TORCH_CHECK(block_table.scalar_type() == at::kInt, "block_table must be int32");
+
+    TORCH_CHECK(q.is_contiguous(), "q must be contiguous");
+    TORCH_CHECK(k_cache.is_contiguous(), "k_cache must be contiguous");
+    TORCH_CHECK(v_cache.is_contiguous(), "v_cache must be contiguous");
+    TORCH_CHECK(block_table.is_contiguous(), "block_table must be contiguous");
+
+    TORCH_CHECK(reinterpret_cast<std::uintptr_t>(q.data_ptr()) % 16 == 0, "q must be 16-byte aligned");
+    TORCH_CHECK(reinterpret_cast<std::uintptr_t>(k_cache.data_ptr()) % 16 == 0, "k_cache must be 16-byte aligned");
+    TORCH_CHECK(reinterpret_cast<std::uintptr_t>(v_cache.data_ptr()) % 16 == 0, "v_cache must be 16-byte aligned");
+
+    const int64_t q_seq_len = q.size(0);
+    const int64_t q_heads = q.size(1);
+    const int64_t kv_heads = k_cache.size(2);
+    const int64_t num_pages = k_cache.size(0);
+    const int64_t page_size = k_cache.size(1);
+
+    TORCH_CHECK(q_seq_len > 0, "Tq must be positive");
+    TORCH_CHECK(context_len > 0, "context_len must be positive");
+    TORCH_CHECK(context_len >= q_seq_len, "context_len must be greater than or equal to Tq");
+    TORCH_CHECK(num_pages > 0, "num_pages must be positive");
+    TORCH_CHECK(page_size > 0, "page_size must be positive");
+    TORCH_CHECK(
+        page_size == 16 || page_size % 32 == 0,
+        "page_size must be 16 or a positive multiple of 32"
+    );
+
+    // 真实logical block数量由context_len决定, 不能直接使用padded block_table的长度
+    const int64_t num_kvcache_block = (context_len + page_size - 1) / page_size;
+
+    TORCH_CHECK(
+        block_table.numel() >= num_kvcache_block,
+        "block_table does not cover context_len"
+    );
+
+    int dtype_code = -1;
+    if (q.scalar_type() == at::kHalf) {
+        dtype_code = 0;
+    } else if (q.scalar_type() == at::kBFloat16) {
+        dtype_code = 1;
+    } else if (q.scalar_type() == at::kFloat) {
+        dtype_code = 2;
+    } else {
+        TORCH_CHECK(false, "Paged FlashAttention supports fp16, bf16 and fp32 only");
+    }
+
+    // FP16/BF16采用Br=32, FP32采用Br=16
+    const int64_t Br = (dtype_code == 2) ? 16 : 32;
+    TORCH_CHECK(q_seq_len <= 65535LL * Br, "Tq exceeds grid.z limit");
+
+    c10::cuda::CUDAGuard device_guard(q.device());
+    auto out = torch::empty_like(q);
+
+    flash_attention_paged_forward_cuda(
+        q.data_ptr(),
+        k_cache.data_ptr(),
+        v_cache.data_ptr(),
+        block_table.data_ptr<int>(),
+        out.data_ptr(),
+        dtype_code,
+        static_cast<int>(context_len),
+        static_cast<int>(q_seq_len),
+        static_cast<int>(q_heads),
+        static_cast<int>(kv_heads),
+        static_cast<int>(num_pages),
+        static_cast<int>(page_size),
+        static_cast<float>(scale),
+        is_causal
+    );
+
+    return out;
+}
 
 
 
@@ -986,6 +1117,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         pybind11::arg("k"),
         pybind11::arg("v"),
         pybind11::arg("query_start_pos"),
+        pybind11::arg("scale"),
+        pybind11::arg("is_causal") = true
+    );
+
+    m.def(
+        "flash_attention_paged_forward",
+        &flash_attention_paged_forward,
+        "tinyInfer Paged FlashAttention forward",
+        pybind11::arg("q"),
+        pybind11::arg("k_cache"),
+        pybind11::arg("v_cache"),
+        pybind11::arg("block_table"),
+        pybind11::arg("context_len"),
+        pybind11::arg("kvcache_block_size"),
         pybind11::arg("scale"),
         pybind11::arg("is_causal") = true
     );

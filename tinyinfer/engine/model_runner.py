@@ -306,7 +306,7 @@ class ModelRunner:
     #  block_tables = [[11, 12], [34, 35], [59, -1]], 所有历史token对应的KV Cache block编号
 
 
-    # 真正的统一调度接口, 实现了mixed batching; 唯一目的就是利用schedule挑选出来的seq去设置context
+    # 真正的统一调度接口, 实现了mixed batching; 唯一目的就是利用scheduler挑选出来的seq去设置context
     def prepare_batch(self, output: SchedulerOutput) -> tuple[torch.Tensor, torch.Tensor]:
         if not output.items:
             raise ValueError("cannot prepare an empty SchedulerOutput")

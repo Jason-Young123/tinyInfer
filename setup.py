@@ -21,6 +21,7 @@ setup(
             sources=[
                 "tinyinfer/csrc/bind.cpp",
                 "tinyinfer/csrc/flash_attention.cu",
+                "tinyinfer/csrc/flash_attention_paged.cu",
                 "tinyinfer/csrc/flash_decoding.cu",
                 "tinyinfer/csrc/rmsnorm.cu",
                 "tinyinfer/csrc/rope.cu",

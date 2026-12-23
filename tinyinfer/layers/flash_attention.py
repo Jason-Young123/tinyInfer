@@ -2,8 +2,6 @@ import torch
 from tinyinfer.utils.extension import load_extension
 
 
-#_FLASH_LOGGED = False
-
 def flash_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -14,11 +12,6 @@ def flash_attention(
 ) -> torch.Tensor:
     if q.device.type != "cuda":
         raise ValueError("FlashAttention requires CUDA tensors")
-    
-    #global _FLASH_LOGGED
-    #if not _FLASH_LOGGED:
-    #    print("[tinyInfer] FlashAttention CUDA backend is active")
-    #    _FLASH_LOGGED = True
 
     q = q.contiguous()
     k = k.contiguous()
@@ -28,11 +21,41 @@ def flash_attention(
         q,
         k,
         v,
-        int(query_start_pos),
-        float(scale),
+        query_start_pos,
+        scale,
         is_causal
     )
 
 
 
+
+# paged 版本
+def flash_attention_paged(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    context_len: int,
+    kvcache_block_size: int,
+    scale: float,
+    is_causal: bool = True,
+) -> torch.Tensor:
+    if q.device.type != "cuda":
+        raise ValueError("Paged FlashAttention requires CUDA tensors")
+
+    q = q.contiguous()
+    k_cache = k_cache.contiguous()
+    v_cache = v_cache.contiguous()
+    block_table = block_table.contiguous()
+
+    return load_extension().flash_attention_paged_forward(
+        q,
+        k_cache,
+        v_cache,
+        block_table,
+        context_len,
+        kvcache_block_size,
+        scale,
+        is_causal
+    )
 

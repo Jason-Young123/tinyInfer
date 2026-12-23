@@ -5,6 +5,7 @@ from torch import nn
 from tinyinfer.utils.context import get_context
 
 from tinyinfer.layers.flash_attention import flash_attention # self-implemented flash attention
+from tinyinfer.layers.flash_attention import flash_attention_paged # self-implemented flash attention in paegd version
 from tinyinfer.layers.flash_decoding import flash_decoding   # self-implemented flash decoding
 
 from tinyinfer.utils.profiler import TimeProfiler
@@ -14,12 +15,12 @@ from tinyinfer.utils.profiler import TimeProfiler
 # 注意这里收到TimeProfiler.PROFILER的控制, 如果为False实际上会跳过注册逻辑, 但本身调用register()不会出错
 _STORE_KV_PROFILER = TimeProfiler().register(name="store_kv", description="Write current K/V into paged KV cache", cycle=35, enabled=True)
 
-_FA_PROFILER = TimeProfiler().register(name="flash attention", description="Flash attention only", cycle=35, enabled=True)
-_KV_GATHER_PROFILER = TimeProfiler().register(name="kv gather", description="Gather KV cache", cycle=35, enabled=False)
+_FA_PROFILER = TimeProfiler().register(name="flash attention", description="Flash attention only", cycle=1, enabled=True)
+#_KV_GATHER_PROFILER = TimeProfiler().register(name="kv gather", description="Gather KV cache", cycle=35, enabled=False)
 _FD_PROFILER = TimeProfiler().register(name="flash decoding", description="Flash decoding only", cycle=35, enabled=True)
 
-_FLASHINFER_FA_PROFILER = TimeProfiler().register(name="flashinfer attention", description="FlashInfer attention only", cycle=35, enabled=True)
-_FLASHINFER_FD_PROFILER = TimeProfiler().register(name="flashinfer decoding", description="FlashInfer decoding only", cycle=35, enabled=True)
+_FLASHINFER_FA_PROFILER = TimeProfiler().register(name="flashinfer attention", description="FlashInfer attention only", cycle=35, enabled=False)
+_FLASHINFER_FD_PROFILER = TimeProfiler().register(name="flashinfer decoding", description="FlashInfer decoding only", cycle=35, enabled=False)
 
 
 
@@ -295,83 +296,35 @@ class Attention(nn.Module):
                 scale=self.scale,
             )
             _FD_PROFILER.record_end()
-            return result
+        
+        else:
+            # prefill/chunked prefill: q_len > 1，直接读取paged KV cache
+            _FA_PROFILER.record_start()
+            result = flash_attention_paged(
+                q=q_i,
+                k_cache=cache_k,
+                v_cache=cache_v,
+                block_table=block_table,
+                context_len=context_len,
+                kvcache_block_size=self.block_size,
+                scale=self.scale,
+                is_causal=True,
+            )
+            _FA_PROFILER.record_end()
 
-        # prefill/chunked prefill: q_len > 1，暂时仍materialize连续历史K/V
-        _KV_GATHER_PROFILER.record_start()
-        k_hist = gather_sequence_kv(
-            cache_k,
-            block_table,
-            context_len,
-            self.block_size,
-        )
-
-        v_hist = gather_sequence_kv(
-            cache_v,
-            block_table,
-            context_len,
-            self.block_size,
-        )
-        _KV_GATHER_PROFILER.record_end()
-
-        _FA_PROFILER.record_start()
-        result = flash_attention(
-            q_i,
-            k_hist,
-            v_hist,
-            query_start_pos=query_start_pos,
-            scale=self.scale,
-            is_causal=True,
-        )
-        _FA_PROFILER.record_end()
+        # else:
+        #     # prefill/chunked prefill: q_len > 1，暂时仍materialize连续历史K/V
+        #     _FA_PROFILER.record_start()
+        #     # _KV_GATHER_PROFILER.record_start()
+        #     k_hist = gather_sequence_kv(cache_k, block_table, context_len, self.block_size)
+        #     v_hist = gather_sequence_kv(cache_v, block_table, context_len, self.block_size)
+        #     # _KV_GATHER_PROFILER.record_end()
+        #     result = flash_attention(q_i, k_hist, v_hist, query_start_pos=query_start_pos, scale=self.scale, is_causal=True)
+        #     _FA_PROFILER.record_end()
 
         return result
 
 
-
-
-    # backend = flashinfer 统一入口:
-    def _flashinfer_attend_uniform_deprecated(
-        self,
-        q_i: torch.Tensor,
-        cache_k: torch.Tensor,
-        cache_v: torch.Tensor,
-        block_table: torch.Tensor,
-        context_len: int,
-        query_start_pos: int,
-    ) -> torch.Tensor:
-        import flashinfer
-
-        q_len = q_i.shape[0]
-        _KV_GATHER_PROFILER.record_start()
-        k_hist = gather_sequence_kv(cache_k, block_table, context_len, self.block_size)
-        v_hist = gather_sequence_kv(cache_v, block_table, context_len, self.block_size)
-        _KV_GATHER_PROFILER.record_end()
-
-        _FLASHINFER_PROFILER.record_start()
-        if q_len == 1:
-            out = flashinfer.single_decode_with_kv_cache(# Decode: [1, Hq, D] -> [Hq, D]
-                q=q_i.squeeze(0),
-                k=k_hist,
-                v=v_hist,
-                kv_layout="NHD",
-                use_tensor_cores=True,
-                sm_scale=self.scale,
-            )
-            out = out.unsqueeze(0) # [Hq, D] -> [1, Hq, D]
-        else:
-            out = flashinfer.single_prefill_with_kv_cache( # Prefill: [Tq, Hq, D]
-                q=q_i,
-                k=k_hist,
-                v=v_hist,
-                kv_layout="NHD",
-                causal=True,
-                sm_scale=self.scale,
-                backend="auto",
-            )
-        _FLASHINFER_PROFILER.record_end()
-
-        return out
 
 
 

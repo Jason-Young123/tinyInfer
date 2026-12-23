@@ -23,7 +23,7 @@ def parse_args():
     parser.add_argument("--speculative", action="store_true", help="Enable speculative decoding.")
     parser.add_argument("--draft-model", default=str(DEFAULT_DRAFT_MODEL), help="Draft model path.")
     parser.add_argument("--max-draft-tokens", type=int, default=5, help="Global K, valid range: 1..32.")
-    parser.add_argument("--max-num-batched-tokens", type=int, default=512)
+    parser.add_argument("--max-num-batched-tokens", type=int, default=2048)
     parser.add_argument("--max-num-seqs", type=int, default=8)
     parser.add_argument("--max-model-len", type=int, default=16384)
     parser.add_argument("--block-size", type=int, default=16)

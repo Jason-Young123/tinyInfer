@@ -18,6 +18,10 @@ _DECODER_LAYER_PROFILER = TimeProfiler().register(name="decoder_layer", descript
 _LAYERNORM1_PROFILER = TimeProfiler().register(name="layer_norm1", description="Profiler for layernorm1", cycle=35, enabled=True)
 _ATTN_PROFILER = TimeProfiler().register(name="attention", description="Profiler for attention", cycle=35, enabled=True)
 _MLP_PROFILER = TimeProfiler().register(name="mlp", description="Profiler for mlp", cycle=35, enabled=True)
+_MLP_PREFILL_PROFILER = TimeProfiler().register(name="mlp prefill", description="MLP for multiple input tokens", cycle=1, enabled=True)
+_MLP_DECODE_PROFILER = TimeProfiler().register(name="mlp decode", description="MLP for single input token", cycle=35, enabled=True)
+_DECODER_LAYER_PREFILL_PROFILER = TimeProfiler().register(name="decoder layer prefill", description="Entire decoder layer for multiple input tokens", cycle=1, enabled=True)
+
 _LAYERNORM2_PROFILER = TimeProfiler().register(name="layer_norm2", description="Profiler for layernorm2", cycle=35, enabled=True)
 
 _ATTN_QKV_PROJ_PROFILER = TimeProfiler().register(name="qkv_proj in attn", description="Profiler for qkv_proj in attention layer", cycle=35, enabled=True)
@@ -185,35 +189,83 @@ class Qwen3DecoderLayer(nn.Module):
         self.self_attn.set_kv_cache(kv_cache)
 
     # 关键前向传播过程, 包含两个pre-norm, 分别针对attention计算和线性层; 各自都包含residual跳连
+    # def forward(
+    #     self,
+    #     hidden_states: torch.Tensor,
+    #     positions: torch.Tensor,
+    # ) -> torch.Tensor:
+    #     _DECODER_LAYER_PROFILER.record_start()
+    #     residual = hidden_states
+
+    #     _LAYERNORM1_PROFILER.record_start()
+    #     hidden_states = self.input_layernorm(hidden_states)
+    #     _LAYERNORM1_PROFILER.record_end()
+        
+    #     _ATTN_PROFILER.record_start()
+    #     hidden_states = self.self_attn(hidden_states, positions)
+    #     _ATTN_PROFILER.record_end()
+      
+    #     hidden_states = residual + hidden_states
+
+    #     residual = hidden_states
+    #     _LAYERNORM2_PROFILER.record_start()
+    #     hidden_states = self.post_attention_layernorm(hidden_states)
+    #     _LAYERNORM2_PROFILER.record_end()
+
+    #     _MLP_PROFILER.record_start()
+    #     hidden_states = self.mlp(hidden_states)
+    #     _MLP_PROFILER.record_end()
+        
+    #     hidden_states = residual + hidden_states
+    #     _DECODER_LAYER_PROFILER.record_end()
+    #     return hidden_states
+
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
     ) -> torch.Tensor:
-        _DECODER_LAYER_PROFILER.record_start()
+
+        num_tokens = hidden_states.shape[0]
+        is_prefill = num_tokens > 1
+
+        if is_prefill:
+            _DECODER_LAYER_PREFILL_PROFILER.record_start()
+
         residual = hidden_states
 
         _LAYERNORM1_PROFILER.record_start()
         hidden_states = self.input_layernorm(hidden_states)
         _LAYERNORM1_PROFILER.record_end()
-        
+
         _ATTN_PROFILER.record_start()
         hidden_states = self.self_attn(hidden_states, positions)
         _ATTN_PROFILER.record_end()
-      
+
         hidden_states = residual + hidden_states
 
         residual = hidden_states
+
         _LAYERNORM2_PROFILER.record_start()
         hidden_states = self.post_attention_layernorm(hidden_states)
         _LAYERNORM2_PROFILER.record_end()
 
-        _MLP_PROFILER.record_start()
+        mlp_profiler = (
+            _MLP_PREFILL_PROFILER
+            if is_prefill
+            else _MLP_DECODE_PROFILER
+        )
+
+        mlp_profiler.record_start()
         hidden_states = self.mlp(hidden_states)
-        _MLP_PROFILER.record_end()
-        
+        mlp_profiler.record_end()
+
         hidden_states = residual + hidden_states
-        _DECODER_LAYER_PROFILER.record_end()
+
+        if is_prefill:
+            _DECODER_LAYER_PREFILL_PROFILER.record_end()
+
         return hidden_states
 
 
