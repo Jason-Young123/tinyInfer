@@ -9,6 +9,11 @@ from tinyinfer.models.qwen3 import Qwen3ForCausalLM
 from tinyinfer.utils.loader import load_weights
 from tinyinfer.engine.speculative import speculative_verify
 
+from tinyinfer.engine.scheduler import Scheduler
+from tinyinfer.engine.sequence import Sequence
+from tinyinfer.sampling_params import SamplingParams
+from tinyinfer.utils.profiler import TimeProfiler
+
 
 DEBUG = False # for debug mode only
 
@@ -46,6 +51,8 @@ def bytes_per_kv_block(hf_config, block_size: int, dtype: torch.dtype) -> int:
     )
 
 
+
+""" -------------------------------------------- for memory profiling ---------------------------------------------"""
 # Resource Statistics 统一采用同一套预算口径，五部分严格相加等于 GPU 总显存：
 # Reserved: TOTAL_MEM * (1 - gpu_memory_utilization), 完全不使用的预留区域
 # Weights: 模型权重
@@ -177,6 +184,79 @@ def build_kv_memory_profile(
 
 
 
+
+""" -------------------------------------------- for runtime warmup ---------------------------------------------"""
+# 运行时预热, 在正式KV Cache分配完成后执行;
+# 使用临时Scheduler构造单请求batch, 分别执行一轮Prefill和一轮Decode
+# 同时支持Target-only模式和Speculative Decoding模式
+def _runtime_warmup(
+    runner: "ModelRunner",
+    num_tokens: int = 1280,
+) -> None:
+    config = runner.config
+    device = runner.device
+
+    # 确保Prefill和后续一轮Decode均有足够的KV Cache空间
+    capacity = runner.kv_cache.num_blocks * config.kvcache_block_size
+    n = min(num_tokens, config.max_num_batched_tokens, config.max_model_len - 2, capacity - 1)
+    if n <= 0:
+        return
+
+    # SD模式下需要额外预留K个proposal token的空间
+    k = config.max_draft_tokens if config.speculative else 0
+    k = min(k, config.max_num_batched_tokens - 1, config.max_model_len - n - 2, capacity - n - 1)
+
+    # ------------------------------ Preparation ------------------------------
+    # 创建dummy请求, 启用非greedy采样以覆盖Top-K、Gumbel-Max等计算路径
+    params = SamplingParams(
+        temperature=0.8,
+        topk=min(100, config.hf_config.vocab_size),
+        max_tokens=k + 2,
+        ignore_eos=True,
+        greedy=False,
+    )
+
+    seq = Sequence([0] * n, params)
+    seq.block_size = config.kvcache_block_size
+
+    # 创建临时Scheduler, 仅管理KV Cache的metadata, 不额外分配KV Cache显存
+    scheduler = Scheduler(config)
+    scheduler.add(seq)
+
+    # 保存原有Profiler状态, 避免Warmup数据污染正式性能统计
+    profiler_enabled = TimeProfiler.PROFILER
+
+    try:
+        TimeProfiler.PROFILER = False
+
+        # 保存并恢复随机数生成器状态, 避免Warmup影响后续真实采样结果
+        with torch.no_grad(), torch.random.fork_rng(devices=[device]):
+
+            # ------------------------------ Runtime Warmup ------------------------------
+            # Iter 0: Prefill, 包含Backbone、LM Head、Sampler、NLL以及D2H
+            # Iter 1: Decode, 包含Flash-Decoding、小M的MLP以及SD验证逻辑
+            for _ in range(2):
+                output, K = scheduler.schedule() # step1: schedule
+
+                if not output.items:
+                    raise RuntimeError("Runtime warmup failed to schedule the dummy request")
+
+                sampled_tokens = runner.run(output, K) # step2: model_run
+                scheduler.postprocess(output, sampled_tokens) # step3: postprocess
+
+            torch.cuda.synchronize(device)
+
+    finally:
+        reset_context()
+        runner.reset_speculative_statistics()
+        TimeProfiler.PROFILER = profiler_enabled
+        # 不调用torch.cuda.empty_cache(), 保留Warmup过程中建立的显存分配缓存
+
+
+
+
+
+
 # Real model runner
 # 当前版本SD模式仅考虑全局(model-level)共享同一个draft token length(= max_draft_tokens), 不考虑request-level/user-level的自适应draft token length调整
 class ModelRunner:
@@ -257,6 +337,9 @@ class ModelRunner:
                 device=self.device,
             )
             self.draft_model.set_kv_cache(self.draft_kv_cache)
+        
+        # step5: Runtime Warmup, 预热真实推理所需的计算路径
+        _runtime_warmup(self, self.config.max_num_batched_tokens)
 
         
 

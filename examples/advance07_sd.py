@@ -63,8 +63,8 @@ def main():
 
     # Model construction and its existing memory profiling happen before
     # the Uvicorn event loop starts.
-    engine = LLM(config, device="cuda", dtype=torch.bfloat16)
-    service = DynamicEngineService(engine, snapshot_interval_s=0.25)
+    engine = LLM(config, device="cuda", dtype=torch.bfloat16) # 由主线程创建, 完整路径为: LLM -> LLMEngine -> 创建model_runner -> 进行_profile和_warmup
+    service = DynamicEngineService(engine, snapshot_interval_s=0.25) # 内部包含_worker_loop
     app = create_app(service)
 
     ui_host = "127.0.0.1" if args.host in {"0.0.0.0", "::"} else args.host
